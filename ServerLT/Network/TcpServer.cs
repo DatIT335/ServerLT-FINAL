@@ -30,12 +30,52 @@ namespace ServerLT.Network
 
         public void Start(int port)
         {
-            _listener = new TcpListener(IPAddress.Any, port);
-            _listener.Start();
-            _isRunning = true;
-            OnLog?.Invoke("Hệ thống", $"Server bắt đầu lắng nghe tại cổng {port} qua SSL...");
+            try
+            {
+                _listener = new TcpListener(IPAddress.Any, port);
+                _listener.Start();
+                _isRunning = true;
+                OnLog?.Invoke("Hệ thống", $"Server bắt đầu lắng nghe tại cổng {port} qua SSL...");
 
-            Task.Run(AcceptClientsAsync);
+                Task.Run(AcceptClientsAsync);
+            }
+            catch (Exception ex)
+            {
+                OnLog?.Invoke("Lỗi Khởi động", ex.Message);
+            }
+        }
+
+        // FIX LỖI CS1061: Thêm hàm Stop để giải phóng tài nguyên và cổng mạng
+        public void Stop()
+        {
+            try
+            {
+                _isRunning = false;
+
+                // 1. Dừng lắng nghe kết nối mới
+                _listener?.Stop();
+
+                // 2. Ngắt kết nối và giải phóng tất cả Client đang online
+                lock (_clients)
+                {
+                    foreach (var sslStream in _clients)
+                    {
+                        try
+                        {
+                            sslStream.Close();
+                            sslStream.Dispose();
+                        }
+                        catch { /* Bỏ qua lỗi khi đóng từng stream lẻ */ }
+                    }
+                    _clients.Clear();
+                }
+
+                OnLog?.Invoke("Hệ thống", "Server đã dừng hoạt động và giải phóng cổng mạng.");
+            }
+            catch (Exception ex)
+            {
+                OnLog?.Invoke("Lỗi Hệ thống", "Lỗi khi dừng Server: " + ex.Message);
+            }
         }
 
         private async Task AcceptClientsAsync()
@@ -48,9 +88,11 @@ namespace ServerLT.Network
                     // Mỗi Client sẽ được xử lý trên một luồng riêng biệt để không gây treo Server
                     _ = Task.Run(() => HandleClientAsync(tcpClient));
                 }
-                catch (Exception ex)
+                catch
                 {
-                    OnLog?.Invoke("Lỗi Hệ thống", "Lỗi chấp nhận kết nối: " + ex.Message);
+                    // Khi _listener.Stop() được gọi, AcceptTcpClientAsync sẽ ném ra ngoại lệ
+                    
+                    if (!_isRunning) break;
                 }
             }
         }
@@ -77,16 +119,26 @@ namespace ServerLT.Network
                     // Kích hoạt sự kiện để Form1 cập nhật bảng DataGridView
                     OnUserJoin?.Invoke(loginData.Username, ip);
 
+                    // Dòng lệnh mới thêm vào để yêu cầu ghi dữ liệu xuống Database
+                    DatabaseManager.SaveLog(ip, $"User {loginData.Username} đăng nhập thành công");
+
+                    // THÊM DÒNG NÀY ĐỂ LƯU LỊCH SỬ VÀO DATABASE
+                    DatabaseManager.SaveLog(ip, "Đăng nhập thành công");
+
                     lock (_clients) { _clients.Add(sslStream); }
 
                     // Vòng lặp giữ kết nối bất đồng bộ
                     byte[] buffer = new byte[1024];
-                    while (tcpClient.Connected)
+                    while (tcpClient.Connected && _isRunning)
                     {
                         // Đọc để phát hiện nếu Client ngắt kết nối đột ngột
                         int read = await sslStream.ReadAsync(buffer, 0, buffer.Length);
                         if (read == 0) break;
                     }
+                    // --- THÊM DÒNG NÀY ĐỂ HIỂN THỊ LÊN GIAO DIỆN KHI CLIENT NGẮT KẾT NỐI ---
+                    OnLog?.Invoke(ip, $"User '{loginData.Username}' đã ngắt kết nối.");
+                    // Lưu lịch sử ngắt kết nối vào Database
+                    DatabaseManager.SaveLog(ip, $"User {loginData.Username} đã ngắt kết nối");
                 }
                 else
                 {
@@ -96,7 +148,7 @@ namespace ServerLT.Network
             }
             catch (Exception ex)
             {
-                OnLog?.Invoke(ip, "Ngắt kết nối: " + ex.Message);
+                if (_isRunning) OnLog?.Invoke(ip, "Ngắt kết nối: " + ex.Message);
             }
             finally
             {
@@ -128,7 +180,7 @@ namespace ServerLT.Network
                     catch
                     {
                         // Nếu gửi lỗi, coi như Client đã mất kết nối và loại bỏ khỏi danh sách
-                        _clients[i].Dispose();
+                        try { _clients[i].Dispose(); } catch { }
                         _clients.RemoveAt(i);
                     }
                 }
@@ -140,10 +192,16 @@ namespace ServerLT.Network
         {
             // Đọc 4 byte header để biết độ dài thực tế
             byte[] sizeBuffer = new byte[4];
-            int readSize = await stream.ReadAsync(sizeBuffer, 0, 4);
-            if (readSize < 4) throw new Exception("Header không hợp lệ.");
+            int totalReadSize = 0;
+            while (totalReadSize < 4)
+            {
+                int read = await stream.ReadAsync(sizeBuffer, totalReadSize, 4 - totalReadSize);
+                if (read == 0) throw new Exception("Kết nối bị ngắt khi đang đọc Header.");
+                totalReadSize += read;
+            }
 
             int size = BitConverter.ToInt32(sizeBuffer, 0);
+            if (size <= 0 || size > 10 * 1024 * 1024) throw new Exception("Kích thước gói tin không hợp lệ.");
 
             // Đọc đủ số lượng byte của gói tin dựa trên độ dài đã lấy
             byte[] messageBuffer = new byte[size];

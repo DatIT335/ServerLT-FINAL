@@ -36,7 +36,7 @@ namespace ServerLT.Database
                         Id INTEGER PRIMARY KEY AUTOINCREMENT,
                         ClientInfo TEXT,
                         Action TEXT,
-                        Timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+                        Timestamp DATETIME DEFAULT (datetime('now', 'localtime'))
                     );";
 
                 using (var cmd = new SQLiteCommand(conn))

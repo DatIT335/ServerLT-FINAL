@@ -29,21 +29,23 @@ namespace ServerLT
         {
             SetupInterface();
             this.Load += Form1_Load;
+
+            // Đảm bảo giải phóng thiết bị khi đóng ứng dụng
             this.FormClosing += (s, e) => {
                 _videoCapturer?.Stop();
                 _audioCapturer?.Stop();
+                _tcpServer?.Stop();
             };
         }
 
+        #region --- THIẾT KẾ GIAO DIỆN ---
         private void SetupInterface()
         {
-            // 1. Cấu hình Form chính
-            this.Text = "ServerLT - LAN Video Streaming & User Management";
-            this.Size = new Size(1000, 750); // Tăng chiều cao để đủ chỗ cho phần thêm User
+            this.Text = "ServerLT Pro - Video & Audio Broadcasting";
+            this.Size = new Size(1000, 750);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.BackColor = Color.FromArgb(30, 30, 30);
 
-            // 2. Tiêu đề chính
             lblTitle = new Label
             {
                 Text = "BẢNG ĐIỀU KHIỂN HỆ THỐNG SERVER",
@@ -53,7 +55,6 @@ namespace ServerLT
                 AutoSize = true
             };
 
-            /*// 3. Khung xem Camera Server
             picPreview = new PictureBox
             {
                 Size = new Size(400, 300),
@@ -61,9 +62,8 @@ namespace ServerLT
                 BorderStyle = BorderStyle.FixedSingle,
                 SizeMode = PictureBoxSizeMode.StretchImage,
                 BackColor = Color.Black
-            };*/
+            };
 
-            // 4. Ô hiển thị Log
             txtLog = new TextBox
             {
                 Multiline = true,
@@ -76,7 +76,6 @@ namespace ServerLT
                 Font = new Font("Consolas", 9)
             };
 
-            // 5. Bảng danh sách User Online
             dgvUsers = new DataGridView
             {
                 Size = new Size(540, 220),
@@ -92,10 +91,9 @@ namespace ServerLT
             dgvUsers.Columns.Add("IP", "Địa chỉ IP");
             dgvUsers.Columns.Add("Time", "Giờ vào");
 
-            // 6. Khu vực Thêm Tài Khoản Mới
             lblAddUserTitle = new Label
             {
-                Text = "THÊM TÀI KHOẢN MỚI",
+                Text = "QUẢN LÝ TÀI KHOẢN SQLITE",
                 Font = new Font("Segoe UI", 10, FontStyle.Bold),
                 ForeColor = Color.LightGray,
                 Location = new Point(20, 480),
@@ -116,7 +114,6 @@ namespace ServerLT
             };
             btnAddUser.Click += btnAddUser_Click;
 
-            // 7. Nút Điều khiển Server
             btnStart = new Button
             {
                 Text = "START SERVER",
@@ -142,7 +139,6 @@ namespace ServerLT
             };
             btnStop.Click += btnStop_Click;
 
-            // 8. Trạng thái
             lblStatus = new Label
             {
                 Text = "Trạng thái: Sẵn sàng",
@@ -158,11 +154,14 @@ namespace ServerLT
                 lblAddUserTitle, txtNewUser, txtNewPass, btnAddUser
             });
         }
+        #endregion
 
+        #region --- LOGIC XỬ LÝ ---
         private void Form1_Load(object sender, EventArgs e)
         {
             try
             {
+                // Khởi tạo DB SQLite và Chứng chỉ SSL
                 DatabaseManager.InitDatabase();
                 CertGenerator.GetCertificate("server.pfx", "123456");
 
@@ -170,7 +169,9 @@ namespace ServerLT
                 _videoCapturer = new VideoCapturer();
                 _audioCapturer = new AudioCapturer();
 
+                // Sự kiện hệ thống
                 _tcpServer.OnLog += (senderName, message) => AppendLog($"{senderName}: {message}");
+
                 _tcpServer.OnUserJoin += (username, ip) => {
                     this.Invoke((MethodInvoker)delegate {
                         dgvUsers.Rows.Add(username, ip, DateTime.Now.ToString("HH:mm:ss"));
@@ -178,6 +179,7 @@ namespace ServerLT
                     });
                 };
 
+                // XỬ LÝ VIDEO
                 _videoCapturer.OnFrameCaptured += (frameData) => {
                     this.Invoke((MethodInvoker)delegate {
                         using (var ms = new MemoryStream(frameData))
@@ -189,9 +191,19 @@ namespace ServerLT
                     _tcpServer.BroadcastMedia(new MediaPacket { Type = "VIDEO", Data = encrypted, IV = iv });
                 };
 
-                AppendLog("Hệ thống: Sẵn sàng.");
+                // FIX LỖI: Bổ sung xử lý ÂM THANH để Client có thể nghe thấy
+                _audioCapturer.OnAudioCaptured += (audioData) => {
+                    byte[] iv;
+                    // Mã hóa âm thanh tương tự video để bảo mật
+                    byte[] encrypted = EncriptionService.EncryptAES(audioData, _sessionKey, out iv);
+
+                    // Phát sóng gói tin Audio tới tất cả Client đang kết nối
+                    _tcpServer.BroadcastMedia(new MediaPacket { Type = "AUDIO", Data = encrypted, IV = iv });
+                };
+
+                AppendLog("Hệ thống: Khởi tạo hoàn tất.");
             }
-            catch (Exception ex) { MessageBox.Show("Lỗi: " + ex.Message); }
+            catch (Exception ex) { MessageBox.Show("Lỗi khởi tạo: " + ex.Message); }
         }
 
         private void btnStart_Click(object sender, EventArgs e)
@@ -200,22 +212,28 @@ namespace ServerLT
             {
                 _tcpServer.Start(8888);
                 _videoCapturer.Start();
-                _audioCapturer.Start();
-                btnStart.Enabled = false; btnStop.Enabled = true;
+                _audioCapturer.Start(); // Bắt đầu thu âm từ Microphone
+
+                btnStart.Enabled = false;
+                btnStop.Enabled = true;
                 lblStatus.Text = "Trạng thái: Đang phát (Port 8888)";
                 lblStatus.ForeColor = Color.Lime;
-                AppendLog("Server: Bắt đầu truyền phát.");
+                AppendLog("Server: Bắt đầu truyền phát nội dung.");
             }
             catch (Exception ex) { MessageBox.Show("Lỗi: " + ex.Message); }
         }
 
         private void btnStop_Click(object sender, EventArgs e)
         {
-            _videoCapturer.Stop(); _audioCapturer.Stop();
-            btnStart.Enabled = true; btnStop.Enabled = false;
+            _videoCapturer.Stop();
+            _audioCapturer.Stop();
+            _tcpServer.Stop();
+
+            btnStart.Enabled = true;
+            btnStop.Enabled = false;
             lblStatus.Text = "Trạng thái: Đã dừng";
             lblStatus.ForeColor = Color.Red;
-            AppendLog("Server: Ngừng phát.");
+            AppendLog("Server: Đã ngừng phát.");
         }
 
         private void btnAddUser_Click(object sender, EventArgs e)
@@ -225,18 +243,19 @@ namespace ServerLT
 
             if (string.IsNullOrEmpty(user) || string.IsNullOrEmpty(pass))
             {
-                MessageBox.Show("Vui lòng nhập đủ User và Pass!");
+                MessageBox.Show("Vui lòng nhập đầy đủ thông tin!");
                 return;
             }
 
+            // Lưu vào SQLite
             if (DatabaseManager.AddUser(user, pass))
             {
-                AppendLog($"Hệ thống: Đã thêm tài khoản '{user}' thành công.");
+                AppendLog($"Hệ thống: Đã thêm tài khoản '{user}'.");
                 txtNewUser.Clear(); txtNewPass.Clear();
             }
             else
             {
-                MessageBox.Show("Tài khoản đã tồn tại!");
+                MessageBox.Show("Tài khoản đã tồn tại hoặc lỗi DB!");
             }
         }
 
@@ -249,5 +268,6 @@ namespace ServerLT
             }
             txtLog.AppendText($"[{DateTime.Now:HH:mm:ss}] {message}{Environment.NewLine}");
         }
+        #endregion
     }
 }
